@@ -4,41 +4,71 @@ package api
 import (
 	"encoding/json"
 	"errors"
-	"log"
+	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/tetedu/tuitio-backend/internal/activity"
 	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
 
 type Server struct {
-	store *store.Store
+	store  *store.Store
+	broker *activity.Broker
 }
 
 func New(st *store.Store) *Server {
 	return &Server{store: st}
 }
 
+// SetActivityBroker attaches the live-activity broker that powers the SSE
+// stream at GET /api/activity/stream. Without it the endpoint reports 503.
+func (s *Server) SetActivityBroker(b *activity.Broker) *Server {
+	s.broker = b
+	return s
+}
+
+// route is one method+pattern+handler binding. Keeping the full list in one
+// place lets routesMux register them and the OpenAPI drift test enumerate the
+// exact set that must appear in the spec.
+type route struct {
+	method  string
+	pattern string
+	handler http.HandlerFunc
+}
+
+func (s *Server) routes() []route {
+	return []route{
+		{"GET", "/{$}", s.index},
+		{"GET", "/healthz", s.health},
+		{"GET", "/api/institutions", s.institutions},
+		{"GET", "/api/institutions/{address}", s.institution},
+		{"GET", "/api/institutions/{address}/stats", s.institutionStats},
+		{"GET", "/api/grants", s.grants},
+		{"GET", "/api/grants/{id}", s.grant},
+		{"GET", "/api/grants/{id}/terms", s.terms},
+		{"GET", "/api/activity", s.activity},
+		{"GET", "/api/activity/stream", s.activityStream},
+		{"GET", "/api/stats", s.stats},
+		{"GET", "/api/indexer", s.indexer},
+		{"GET", "/openapi.json", s.openapi},
+	}
+}
+
 // routesMux builds the route table without the metrics wrapper, so tests can
-// assert wiring without executing handlers against a nil store.
+// assert wiring without executing handlers against a nil store. The Prometheus
+// scrape endpoint at /metrics is served alongside the API routes.
 func (s *Server) routesMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	// "/{$}" matches the root path exactly, so unknown paths still 404
 	// rather than falling through to this handler.
 	mux.Handle("GET /metrics", metrics.Handler())
-	mux.HandleFunc("GET /{$}", s.index)
-	mux.HandleFunc("GET /healthz", s.health)
-	mux.HandleFunc("GET /api/institutions", s.institutions)
-	mux.HandleFunc("GET /api/institutions/{address}", s.institution)
-	mux.HandleFunc("GET /api/institutions/{address}/stats", s.institutionStats)
-	mux.HandleFunc("GET /api/grants", s.grants)
-	mux.HandleFunc("GET /api/grants/{id}", s.grant)
-	mux.HandleFunc("GET /api/grants/{id}/terms", s.terms)
-	mux.HandleFunc("GET /api/activity", s.activity)
-	mux.HandleFunc("GET /api/stats", s.stats)
-	mux.HandleFunc("GET /api/indexer", s.indexer)
+	for _, r := range s.routes() {
+		mux.HandleFunc(r.method+" "+r.pattern, r.handler)
+	}
 	return mux
 }
 
@@ -61,13 +91,15 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/institutions",
 			"GET /api/institutions/{address}",
 			"GET /api/institutions/{address}/stats",
-			"GET /api/grants?sponsor=&institution=&status=",
+			"GET /api/grants?sponsor=&institution=&status=&limit=&cursor=",
 			"GET /api/grants/{id}",
 			"GET /api/grants/{id}/terms",
-			"GET /api/activity?limit=",
+			"GET /api/activity?limit=&cursor=",
+			"GET /api/activity/stream",
 			"GET /api/stats",
 			"GET /api/indexer",
 			"GET /metrics",
+			"GET /openapi.json",
 		},
 		"app":        "https://tuitio-frontend.vercel.app",
 		"repository": "https://github.com/tetedu/tuitio-backend",
@@ -87,12 +119,22 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) institutions(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.Institutions(r.Context())
-	if err != nil {
-		writeInternal(w, "list institutions", err)
+	limit, cursor, ok := s.pageParams(w, r)
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	if cursor != "" {
+		if _, _, err := store.DecodeInstitutionCursor(cursor); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+	}
+	items, next, err := s.store.InstitutionsPage(r.Context(), cursor, limit)
+	if err != nil {
+		writeInternal(w, r, "list institutions", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
 }
 
 func (s *Server) institution(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +144,7 @@ func (s *Server) institution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeInternal(w, "get institution", err)
+		writeInternal(w, r, "get institution", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, one)
@@ -117,20 +159,30 @@ func (s *Server) institutionStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeInternal(w, "institution stats", err)
+		writeInternal(w, r, "institution stats", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	list, err := s.store.Grants(r.Context(), q.Get("sponsor"), q.Get("institution"), q.Get("status"))
-	if err != nil {
-		writeInternal(w, "list grants", err)
+	limit, cursor, ok := s.pageParams(w, r)
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	if cursor != "" {
+		if _, err := store.DecodeGrantCursor(cursor); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+	}
+	q := r.URL.Query()
+	items, next, err := s.store.GrantsPage(r.Context(), q.Get("sponsor"), q.Get("institution"), q.Get("status"), cursor, limit)
+	if err != nil {
+		writeInternal(w, r, "list grants", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
 }
 
 func (s *Server) grant(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +196,7 @@ func (s *Server) grant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeInternal(w, "get grant", err)
+		writeInternal(w, r, "get grant", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, one)
@@ -161,29 +213,83 @@ func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := s.store.Terms(r.Context(), id)
 	if err != nil {
-		writeInternal(w, "list terms", err)
+		writeInternal(w, r, "list terms", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
-	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
-	if err != nil {
-		limit = 50
-	}
-	list, err := s.store.Activity(r.Context(), limit)
-	if err != nil {
-		writeInternal(w, "list activity", err)
+	limit, cursor, ok := s.pageParams(w, r)
+	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	if cursor != "" {
+		if _, _, err := store.DecodeActivityCursor(cursor); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+	}
+	items, next, err := s.store.ActivityPage(r.Context(), cursor, limit)
+	if err != nil {
+		writeInternal(w, r, "list activity", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
+}
+
+// activityStream streams indexed activity as Server-Sent Events. Each event
+// carries the same shape as the rows returned by GET /api/activity, so a client
+// can fall back to polling the identical contract. The connection closes when
+// the client disconnects or the server shuts down.
+func (s *Server) activityStream(w http.ResponseWriter, r *http.Request) {
+	if s.broker == nil {
+		writeError(w, http.StatusServiceUnavailable, "live activity stream is disabled")
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	ch, cancel := s.broker.Subscribe()
+	defer cancel()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	// Opening comment proves the stream is live to proxies that buffer the
+	// first bytes; it is not a data frame a client should parse.
+	io.WriteString(w, ": connected\n\n")
+	flusher.Flush()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			data, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			io.WriteString(w, "data: ")
+			w.Write(data)
+			io.WriteString(w, "\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	st, err := s.store.Stats(r.Context())
 	if err != nil {
-		writeInternal(w, "stats", err)
+		writeInternal(w, r, "stats", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -195,13 +301,26 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 func (s *Server) indexer(w http.ResponseWriter, r *http.Request) {
 	st, err := s.store.IndexerStatus(r.Context())
 	if err != nil {
-		writeInternal(w, "indexer status", err)
+		writeInternal(w, r, "indexer status", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
 }
 
 // ----- helpers ---------------------------------------------------------------
+
+// pageParams reads ?limit= and ?cursor=, validating the limit. An invalid
+// limit is a client error and short-circuits the handler before it touches the
+// store; the cursor itself is validated later by the store's decoder, which is
+// what lets a malformed cursor return 400 without a database round-trip.
+func (s *Server) pageParams(w http.ResponseWriter, r *http.Request) (limit int, cursor string, ok bool) {
+	limit, err := store.ParsePageLimit(r.URL.Query().Get("limit"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "limit must be an integer between 1 and 200")
+		return 0, "", false
+	}
+	return limit, r.URL.Query().Get("cursor"), true
+}
 
 func parseID(w http.ResponseWriter, raw string) (int64, bool) {
 	id, err := strconv.ParseInt(raw, 10, 64)
@@ -219,7 +338,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 		v = struct{}{}
 	}
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("write response: %v", err)
+		slog.Default().Error("write response", "error", err)
 	}
 }
 
@@ -227,7 +346,7 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-func writeInternal(w http.ResponseWriter, op string, err error) {
-	log.Printf("%s: %v", op, err)
+func writeInternal(w http.ResponseWriter, r *http.Request, op string, err error) {
+	slog.Default().ErrorContext(r.Context(), op, "error", err)
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
