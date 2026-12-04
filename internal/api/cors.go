@@ -42,13 +42,18 @@ func (m *corsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.next.ServeHTTP(w, r)
 }
 
-// Routes wraps the mux with CORS handling and short-lived ETag caching for
-// the given allowed origins. maxAge is optional; when omitted the default of
+// RoutesWithCORS wraps the mux with request-id assignment, structured request
+// logging, CORS handling and short-lived ETag caching for the given allowed
+// origins. The request-id middleware is outermost so the id is on the context
+// for everything inside it. maxAge is optional; when omitted the default of
 // defaultCacheMaxAge seconds applies.
 func (s *Server) RoutesWithCORS(origins []string, maxAge ...int) http.Handler {
 	age := defaultCacheMaxAge
 	if len(maxAge) > 0 {
 		age = maxAge[0]
 	}
-	return newCORSMiddleware(origins, newCacheMiddleware(age, s.Routes()))
+	var handler http.Handler = newCORSMiddleware(origins, newCacheMiddleware(age, s.Routes()))
+	handler = s.LoggingMiddleware(handler)
+	handler = s.RequestIDMiddleware(handler)
+	return handler
 }
