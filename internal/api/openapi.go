@@ -114,6 +114,23 @@ func openAPIPaths() map[string]any {
 				"responses":   map[string]any{"200": responseRef("ActivityList")},
 			},
 		},
+		"/api/activity/stream": map[string]any{
+			"get": map[string]any{
+				"summary":     "Server-Sent Events stream of live indexed activity",
+				"operationId": "streamActivity",
+				"responses": map[string]any{
+					"200": map[string]any{
+						"description": "A text/event-stream of activity events",
+						"content": map[string]any{
+							"text/event-stream": map[string]any{
+								"schema": map[string]any{"type": "string"},
+							},
+						},
+					},
+					"503": errorResponse(),
+				},
+			},
+		},
 		"/api/stats": map[string]any{
 			"get": map[string]any{
 				"summary":     "Aggregate counts across the read model",

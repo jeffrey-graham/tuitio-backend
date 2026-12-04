@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tetedu/tuitio-backend/internal/activity"
 	"github.com/tetedu/tuitio-backend/internal/api"
 	"github.com/tetedu/tuitio-backend/internal/chain"
 	"github.com/tetedu/tuitio-backend/internal/config"
@@ -42,6 +43,11 @@ func main() {
 		cfg.StartLedger,
 	)
 
+	// Live-activity broker: the indexer publishes each recorded activity and the
+	// SSE endpoint streams it. Buffer 256 events per subscriber so a brief
+	// client stall never backs up the indexer.
+	broker := activity.NewBroker(256)
+	ix.SetBroker(broker)
 	// Simulation needs an existing account to name as the transaction source;
 	// it neither signs nor submits, so any funded address works.
 	reconcileSource := os.Getenv("RECONCILE_SOURCE")
@@ -71,7 +77,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.Host, cfg.Port),
-		Handler:           api.New(st).RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
+		Handler:           api.New(st).SetActivityBroker(broker).RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
